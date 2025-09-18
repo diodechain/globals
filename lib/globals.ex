@@ -245,7 +245,7 @@ defmodule Globals do
     old2 = put(key, new, gen)
 
     if old2 != old do
-      Logger.warning("update conflict in ~p", [key])
+      Logger.warning("update conflict in #{inspect(key)}")
     end
 
     new
