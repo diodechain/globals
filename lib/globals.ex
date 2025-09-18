@@ -337,6 +337,24 @@ defmodule Globals do
   end
 
   @doc """
+    subscribed? returns true if the given key is subscribed to by the given whom
+
+    - key is the name of the key and can be any() term
+    - whom is the pid that will receive the updates
+
+    Example:
+
+    iex> Globals.subscribe(:key24)
+    iex> Globals.subscribed?(:key24)
+    true
+    iex> Globals.subscribed?(:key25)
+    false
+  """
+  def subscribed?(key, whom \\ self()) do
+    call({:subscribed?, key, whom})
+  end
+
+  @doc """
     unsubscribe unsubscribes from the given keys
 
     - key(s) can be a single key or a list of keys
@@ -426,6 +444,10 @@ defmodule Globals do
   @impl true
   def handle_call({:unsubscribe, keys, whom}, _from, g = %Globals{}) do
     {:reply, :ok, do_unsubscribe(g, keys, whom)}
+  end
+
+  def handle_call({:subscribed?, key, whom}, _from, g = %Globals{}) do
+    {:reply, Map.has_key?(Map.get(g.subscribers, key, %{}), whom), g}
   end
 
   def handle_call(
