@@ -645,44 +645,32 @@ defmodule Globals do
 
     Example:
 
-    iex> Globals.cache(:key, fn -> "new_value" end)
+    iex> Globals.cache(:cache_key, fn -> "new_value" end, 1000)
     "new_value"
-    iex> Globals.get(:key) |> elem(0)
+    iex> Globals.get(:cache_key)
     "new_value"
+    iex> Process.sleep(2000)
+    :ok
+    iex> Globals.get(:cache_key)
+    nil
   """
-  def cache(key, fun, timeout \\ 5_000)
+  def cache(key, fun, timeout \\ 5_000) do
+    value =
+      get(key) ||
+        locked({__MODULE__, :cache, key}, fn ->
+          get(key) || set(key, fun.())
+        end)
 
-  def cache(key, fun, :infinity) do
-    now = System.system_time(:millisecond)
-
-    case get(key) do
-      nil ->
-        value = fun.()
-        put(key, {value, now})
-        value
-
-      {value, _timestamp} ->
-        value
+    if timeout != :infinity do
+      Debouncer.apply(
+        {__MODULE__, :cache, key},
+        fn ->
+          pop(key)
+        end,
+        timeout
+      )
     end
-  end
 
-  def cache(key, fun, timeout) do
-    now = System.system_time(:millisecond)
-
-    case get(key) do
-      {value, timestamp} ->
-        if now - timestamp > timeout do
-          value = fun.()
-          put(key, {value, now})
-          value
-        else
-          value
-        end
-
-      _other ->
-        value = fun.()
-        put(key, {value, now})
-        value
-    end
+    value
   end
 end
