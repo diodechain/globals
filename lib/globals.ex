@@ -144,6 +144,30 @@ defmodule Globals do
   end
 
   @doc """
+    put_new sets the new value and returns true if the key was not already set
+
+    Example:
+
+    iex> Globals.put_new(:key5, "value")
+    true
+
+    iex> Globals.put_new(:key6, "value1")
+    true
+    iex> Globals.put_new(:key6, "value2")
+    false
+    iex> Globals.get(:key6)
+    "value1"
+  """
+  def put_new(key, value) do
+    if :ets.insert_new(__MODULE__, {key, value}) do
+      GenServer.cast(__MODULE__, {:put, key, nil, value, nil})
+      true
+    else
+      false
+    end
+  end
+
+  @doc """
     put sets the new value and returns the OLD value
 
     Example:
