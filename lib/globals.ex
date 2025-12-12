@@ -233,7 +233,7 @@ defmodule Globals do
         {fun, gen} = call({:update, key})
         if fun != nil, do: do_update(key, fun, gen)
       end,
-      1000
+      update_timeout()
     )
   end
 
@@ -251,8 +251,33 @@ defmodule Globals do
     Debouncer.immediate(
       {__MODULE__, key},
       fn -> do_update(key, fun) end,
-      1000
+      update_timeout()
     )
+  end
+
+  @doc """
+    Update_timeout returns the debounce timeout for the update function. When
+    calling `Globals.update()` or `Globals.update_await()` the function will be debounced for the timeout.
+
+    Example:
+
+    iex> Globals.update_timeout()
+    1000
+  """
+  def update_timeout() do
+    :persistent_term.get(:globals_update_timeout, 1000)
+  end
+
+  @doc """
+    Set_update_timeout sets the debounce timeout for the update function.
+
+    Example:
+
+    iex> Globals.set_update_timeout(2000)
+    :ok
+  """
+  def set_update_timeout(timeout) when is_integer(timeout) do
+    :persistent_term.put(:globals_update_timeout, timeout)
   end
 
   defp do_update(key, fun, gen \\ nil) do
