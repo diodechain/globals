@@ -69,6 +69,29 @@ defmodule Globals do
   end
 
   @doc """
+  get_lazy returns the value of the key or calls the function to get the value if the key is not found
+
+  Example:
+
+  iex> Globals.get_lazy(:key14, fn -> "value" end)
+  "value"
+  iex> Globals.set(:key14, false)
+  false
+  iex> Globals.get_lazy(:key14, fn -> "value" end)
+  false
+  iex> Globals.set(:key14, nil)
+  nil
+  iex> Globals.get_lazy(:key14, fn -> "value" end)
+  "value"
+  """
+  def get_lazy(key, fun) do
+    case get(key) do
+      nil -> fun.()
+      value -> value
+    end
+  end
+
+  @doc """
     get_g returns the value of the key and the generation
 
     The generation is a monotonically increasing number that is incremented every time a value is updated.
@@ -101,7 +124,7 @@ defmodule Globals do
   "value2"
   """
   def await(key, timeout \\ :infinity) do
-    get(key) || call({:await, key}, timeout)
+    get_lazy(key, fn -> call({:await, key}, timeout) end)
   end
 
   @doc """
@@ -705,10 +728,11 @@ defmodule Globals do
   """
   def cache(key, fun, timeout \\ 5_000) do
     value =
-      get(key) ||
+      get_lazy(key, fn ->
         locked({__MODULE__, :cache, key}, fn ->
           get(key) || set(key, fun.())
         end)
+      end)
 
     if timeout != :infinity do
       Debouncer.apply(
