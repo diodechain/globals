@@ -137,9 +137,11 @@ defmodule Globals do
 
   Example:
 
-  iex> Globals.set(:key, "value")
-  iex> Globals.await_new(:key)
-  "value"
+  iex> Globals.set(:await_new_key, "value")
+  iex> spawn(fn -> Globals.put(:await_new_key, Process.sleep(1000))  end)
+  iex> {time, :ok} =:timer.tc(fn -> Globals.await_new(:await_new_key) end)
+  iex> time > 1000_000 and time < 1000_000 + 100_000
+  true
   """
   def await_new(key, timeout \\ :infinity) do
     subscribe(key)
@@ -347,6 +349,12 @@ defmodule Globals do
 
     iex> Globals.set_update_timeout(2000)
     :ok
+    iex> Globals.update_timeout()
+    2000
+    iex> Globals.set_update_timeout(1000)
+    :ok
+    iex> Globals.update_timeout()
+    1000
   """
   def set_update_timeout(timeout) when is_integer(timeout) do
     :persistent_term.put(:globals_update_timeout, timeout)
@@ -618,20 +626,20 @@ defmodule Globals do
         from,
         g = %Globals{waiting: waiting, generation: gen, refreshers: refs}
       ) do
-        timer = Process.send_after(self(), {:timeout, key, from}, @timeout - 2000)
+    timer = Process.send_after(self(), {:timeout, key, from}, @timeout - 2000)
 
-        waiting =
+    waiting =
       Map.update(waiting, key, [{gen, from, timer}], fn pids -> [{gen, from, timer} | pids] end)
 
-        fun = fun || Map.get(refs, key)
+    fun = fun || Map.get(refs, key)
 
-        if fun == nil do
-          Logger.info("Awaiting undefined key: #{inspect(key)}")
-        else
-          update(key, fun, gen)
-        end
+    if fun == nil do
+      Logger.info("Awaiting undefined key: #{inspect(key)}")
+    else
+      update(key, fun, gen)
+    end
 
-        {:noreply, %Globals{g | waiting: waiting}}
+    {:noreply, %Globals{g | waiting: waiting}}
   end
 
   def handle_call({:incr, key, default}, _from, g = %Globals{generation: generation}) do

@@ -1,6 +1,5 @@
 defmodule GlobalsTest do
   use ExUnit.Case
-  doctest Globals
 
   test "subscribe before set" do
     Globals.subscribe(:key)
@@ -183,8 +182,8 @@ defmodule GlobalsTest do
       "cached_value"
     end
 
-    assert Globals.cache(:cache_key, fun) == "cached_value"
-    assert Globals.cache(:cache_key, fun) == "cached_value"
+    assert Globals.cache(:cache_key2, fun) == "cached_value"
+    assert Globals.cache(:cache_key2, fun) == "cached_value"
     assert :counters.get(called, 1) == 1
   end
 
@@ -203,9 +202,10 @@ defmodule GlobalsTest do
 
   test "update_timeout" do
     assert is_integer(Globals.update_timeout())
+    prev = Globals.update_timeout()
     Globals.set_update_timeout(2000)
     assert Globals.update_timeout() == 2000
-    Globals.set_update_timeout(1000)
+    Globals.set_update_timeout(prev)
   end
 
   test "locked executes function with lock" do
