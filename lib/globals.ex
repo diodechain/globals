@@ -2,6 +2,9 @@ defmodule Globals do
   use GenServer
   require Logger
 
+  # Optional wx/Desktop hooks when embedding in desktop apps; not a regular dependency.
+  @compile {:no_warn_undefined, [{Desktop.Env, :wx_use_env, 0}, {:wxMenu, :connect, 3}]}
+
   @moduledoc """
   Globals is a module that provides ETS backed global varaibles with PubSub capabilities.
 
@@ -103,7 +106,8 @@ defmodule Globals do
 
   def update_await(key, opts \\ []) do
     timeout = Keyword.get(opts, :timeout)
-    call({:update_await, key}, timeout)
+    fun = Keyword.get(opts, :fun)
+    call({:update_await, key, fun}, timeout)
   end
 
   @doc """
@@ -125,6 +129,28 @@ defmodule Globals do
   """
   def await(key, timeout \\ :infinity) do
     get_lazy(key, fn -> call({:await, key}, timeout) end)
+  end
+
+  @doc """
+  await_new is similiar to await() but will block for timeout until another process
+  defines the key or the timeout expires.
+
+  Example:
+
+  iex> Globals.set(:key, "value")
+  iex> Globals.await_new(:key)
+  "value"
+  """
+  def await_new(key, timeout \\ :infinity) do
+    subscribe(key)
+
+    receive do
+      {:update, ^key, value} ->
+        value
+    after
+      timeout ->
+        raise "Timeout waiting for new value for key: #{inspect(key)}"
+    end
   end
 
   @doc """
@@ -183,6 +209,7 @@ defmodule Globals do
   """
   def put_new(key, value) do
     if :ets.insert_new(__MODULE__, {key, value}) do
+      :telemetry.execute([:globals, :put], %{:key => key})
       GenServer.cast(__MODULE__, {:put, key, nil, value, nil})
       true
     else
@@ -201,8 +228,13 @@ defmodule Globals do
   """
   def put(key, value, src_gen \\ nil) do
     old = get(key, nil)
-    :ets.insert(__MODULE__, {key, value})
-    GenServer.cast(__MODULE__, {:put, key, old, value, src_gen})
+
+    if src_gen != nil or old != value do
+      :telemetry.execute([:globals, :put], %{:key => key})
+      :ets.insert(__MODULE__, {key, value})
+      GenServer.cast(__MODULE__, {:put, key, old, value, src_gen})
+    end
+
     old
   end
 
@@ -221,6 +253,7 @@ defmodule Globals do
     nil
   """
   def push(key, value) do
+    :telemetry.execute([:globals, :push], %{:key => key})
     call({:push, key, value})
   end
 
@@ -250,14 +283,8 @@ defmodule Globals do
     "new_value"
   """
   def update(key) do
-    Debouncer.immediate(
-      {__MODULE__, key},
-      fn ->
-        {fun, gen} = call({:update, key})
-        if fun != nil, do: do_update(key, fun, gen)
-      end,
-      update_timeout()
-    )
+    :telemetry.execute([:globals, :update], %{:key => key})
+    update(key, nil, nil)
   end
 
   @doc """
@@ -270,12 +297,34 @@ defmodule Globals do
     iex> Globals.get(:key23)
     "new_value"
   """
-  def update(key, fun) do
-    Debouncer.immediate(
-      {__MODULE__, key},
-      fn -> do_update(key, fun) end,
-      update_timeout()
-    )
+  def update(key, fun, gen \\ nil) do
+    :telemetry.execute([:globals, :update], %{:key => key})
+
+    spawn(fn ->
+      {fun, gen} =
+        if fun == nil do
+          call({:get_update_fun, key})
+        else
+          {fun, gen}
+        end
+
+      if fun == nil do
+        Debouncer.immediate(
+          {__MODULE__, key, :warning},
+          fn ->
+            Logger.debug("Update function is undefined for key: #{inspect(key)}")
+          end
+        )
+      else
+        Debouncer.immediate(
+          {__MODULE__, key},
+          fn ->
+            do_update(key, fun, gen)
+          end,
+          update_timeout()
+        )
+      end
+    end)
   end
 
   @doc """
@@ -303,7 +352,7 @@ defmodule Globals do
     :persistent_term.put(:globals_update_timeout, timeout)
   end
 
-  defp do_update(key, fun, gen \\ nil) do
+  defp do_update(key, fun, gen) do
     {old, other_gen} = get_g(key)
     gen = gen || other_gen
 
@@ -454,7 +503,7 @@ defmodule Globals do
         Process.demonitor(ref)
         Map.delete(mons, whom)
       else
-        Map.put(mons, whom, new_keys)
+        Map.put(mons, whom, {ref, new_keys})
       end
 
     subs = do_unsubscribe_key_subs(subs, Enum.to_list(remove_keys), whom)
@@ -479,7 +528,12 @@ defmodule Globals do
   @impl true
   def handle_cast({:put, key, old, value, src_gen}, g = %Globals{generation: generation}) do
     g = %Globals{g | generation: generation + 1}
-    {:noreply, publish(g, key, value, old, src_gen)}
+
+    if src_gen != nil or old != value do
+      {:noreply, publish(g, key, value, old, src_gen)}
+    else
+      {:noreply, g}
+    end
   end
 
   def handle_cast(:pop, g = %Globals{generation: generation}) do
@@ -514,6 +568,14 @@ defmodule Globals do
   end
 
   @impl true
+  def handle_call({:connect, object, command, callback, id}, _from, g = %Globals{}) do
+    Desktop.Env.wx_use_env()
+    opts = [{:callback, fn _, _ -> callback.() end}]
+    opts = if id == nil, do: opts, else: [{:id, id} | opts]
+    ret = :wxMenu.connect(object, command, opts)
+    {:reply, ret, g}
+  end
+
   def handle_call({:unsubscribe, keys, whom}, _from, g = %Globals{}) do
     {:reply, :ok, do_unsubscribe(g, keys, whom)}
   end
@@ -544,31 +606,32 @@ defmodule Globals do
      %Globals{g | dependencies: deps, refreshers: Map.put(refs, key, fun)}}
   end
 
-  def handle_call(
-        {:await, key},
-        from,
-        g = %Globals{waiting: waiting, refreshers: refs}
-      ) do
+  def handle_call({:await, key}, from, g = %Globals{}) do
     case get(key) do
-      nil ->
+      nil -> handle_call({:update_await, key, nil}, from, g)
+      value -> {:reply, value, g}
+    end
+  end
+
+  def handle_call(
+        {:update_await, key, fun},
+        from,
+        g = %Globals{waiting: waiting, generation: gen, refreshers: refs}
+      ) do
         timer = Process.send_after(self(), {:timeout, key, from}, @timeout - 2000)
 
         waiting =
-          Map.update(waiting, key, [{nil, from, timer}], fn pids ->
-            [{nil, from, timer} | pids]
-          end)
+      Map.update(waiting, key, [{gen, from, timer}], fn pids -> [{gen, from, timer} | pids] end)
 
-        if Map.has_key?(refs, key) do
-          update(key)
-        else
+        fun = fun || Map.get(refs, key)
+
+        if fun == nil do
           Logger.info("Awaiting undefined key: #{inspect(key)}")
+        else
+          update(key, fun, gen)
         end
 
         {:noreply, %Globals{g | waiting: waiting}}
-
-      value ->
-        {:reply, value, g}
-    end
   end
 
   def handle_call({:incr, key, default}, _from, g = %Globals{generation: generation}) do
@@ -598,17 +661,7 @@ defmodule Globals do
     {:reply, {value, generation}, g}
   end
 
-  def handle_call({:update_await, key}, from, g = %Globals{waiting: waiting, generation: gen}) do
-    timer = Process.send_after(self(), {:timeout, key, from}, @timeout - 2000)
-
-    waiting =
-      Map.update(waiting, key, [{gen, from, timer}], fn pids -> [{gen, from, timer} | pids] end)
-
-    update(key)
-    {:noreply, %Globals{g | waiting: waiting}}
-  end
-
-  def handle_call({:update, key}, _from, g = %Globals{refreshers: refs, generation: gen}) do
+  def handle_call({:get_update_fun, key}, _from, g = %Globals{refreshers: refs, generation: gen}) do
     {:reply, {Map.get(refs, key), gen}, g}
   end
 
@@ -705,7 +758,11 @@ defmodule Globals do
     "new_value"
   """
   def locked(lockname, fun) do
-    :global.trans({lockname, self()}, fun)
+    # `:global.trans({ResourceId, LockRequesterId}, fun)` — the first element scopes the mutex,
+    # the second identifies the requester. Distinct processes must use distinct requester ids
+    # so they actually serialize, while distinct locknames must use distinct resource ids so
+    # unrelated locks do not contend.
+    :global.trans({{__MODULE__, lockname}, self()}, fun)
   end
 
   @doc """

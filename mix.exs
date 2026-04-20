@@ -8,6 +8,7 @@ defmodule Globals.MixProject do
       elixir: "~> 1.16",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      aliases: [lint: ["compile --warnings-as-errors", "format --check-formatted"]],
       description:
         "Globals is a module that provides ETS backed global state storage with PubSub capabilities.",
       package: %{
@@ -28,7 +29,8 @@ defmodule Globals.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:debouncer, "~> 0.1"},
+      {:telemetry, "~> 1.0"},
+      {:debouncer, "~> 1.0"},
       {:profiler, "~> 0.4"},
       {:ex_doc, "~> 0.30", only: :dev, runtime: false}
       # {:dep_from_hexpm, "~> 0.3.0"},
