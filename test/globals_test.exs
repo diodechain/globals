@@ -276,6 +276,96 @@ defmodule GlobalsTest do
     _ = other
   end
 
+  test "locked leaves no state in locks or lock_monitors after many create/delete and reuse cycles" do
+    for i <- 1..25 do
+      k = {:lock_lifecycle, i, System.unique_integer([:positive])}
+      assert :ok = Globals.locked(k, fn -> :ok end)
+    end
+
+    for _ <- 1..30 do
+      k = {:lock_reuse_single, System.unique_integer([:positive])}
+
+      for _ <- 1..5 do
+        assert :ok = Globals.locked(k, fn -> :ok end)
+      end
+    end
+
+    assert_lock_maps_empty()
+  end
+
+  test "killing a mid-queue waiter does not block later waiters for the same lock" do
+    lockname = {:dead_waiter, System.unique_integer([:positive])}
+    parent = self()
+
+    holder =
+      spawn_link(fn ->
+        Globals.locked(lockname, fn ->
+          send(parent, :holder_in)
+
+          receive do
+            :release -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :holder_in, 1_000
+
+    w1 =
+      spawn(fn ->
+        Globals.locked(lockname, fn -> send(parent, :w1_should_never_run) end)
+      end)
+
+    _w2 =
+      spawn_link(fn ->
+        Globals.locked(lockname, fn ->
+          send(parent, :w2_in)
+        end)
+      end)
+
+    # Wait until holder, w1, and w2 are all in the queue (order: head + two waiters)
+    assert wait_lock_queue_at_least!(lockname, 3) == :ok
+    assert lock_queue_len(lockname) == 3
+
+    Process.exit(w1, :kill)
+    # DOWN removes the dead mid-queue waiter; holder + w2 remain
+    assert wait_lock_queue_eq!(lockname, 2) == :ok
+
+    send(holder, :release)
+    assert_receive :w2_in, 1_000
+    refute_receive :w1_should_never_run, 200
+    assert_lock_maps_empty()
+  end
+
+  describe "locked releases lock across callback failure modes" do
+    test "raise propagates and follow-up acquires" do
+      lockname = {:locked_fail_raise, System.unique_integer([:positive])}
+
+      assert_raise RuntimeError, ~r/intentional raise/, fn ->
+        Globals.locked(lockname, fn -> raise "intentional raise" end)
+      end
+
+      assert_follow_up_locked_acquires(lockname)
+    end
+
+    test "throw propagates and follow-up acquires" do
+      lockname = {:locked_fail_throw, System.unique_integer([:positive])}
+
+      assert catch_throw(Globals.locked(lockname, fn -> throw(:intentional_throw) end)) ==
+               :intentional_throw
+
+      assert_follow_up_locked_acquires(lockname)
+    end
+
+    test "exit propagates and follow-up acquires" do
+      lockname = {:locked_fail_exit, System.unique_integer([:positive])}
+
+      assert catch_exit(Globals.locked(lockname, fn -> exit({:intentional_exit, :test}) end)) ==
+               {:intentional_exit, :test}
+
+      assert_follow_up_locked_acquires(lockname)
+    end
+  end
+
   test "unsubscribe" do
     Globals.subscribe(:unsub_key)
     assert Globals.subscribed?(:unsub_key) == true
@@ -313,5 +403,68 @@ defmodule GlobalsTest do
     assert Globals.incr(:d) == 2
     assert Globals.incr(:d) == 3
     assert Globals.incr(:d) == 4
+  end
+
+  # If :global.trans leaked the mutex on failure, Task.await/2 would time out.
+  defp assert_follow_up_locked_acquires(lockname) do
+    assert Task.await(
+             Task.async(fn -> Globals.locked(lockname, fn -> :after_failure end) end),
+             2_000
+           ) == :after_failure
+  end
+
+  defp assert_lock_maps_empty do
+    %Globals{locks: locks, lock_monitors: mons} = :sys.get_state(Globals)
+    assert locks == %{}
+    assert mons == %{}
+  end
+
+  defp lock_queue_len(lockname) do
+    %Globals{locks: locks} = :sys.get_state(Globals)
+
+    case Map.get(locks, lockname) do
+      nil -> 0
+      q -> :queue.len(q)
+    end
+  end
+
+  defp wait_lock_queue_at_least!(lockname, min_len) do
+    found? =
+      Enum.find_value(1..200, fn _ ->
+        if lock_queue_len(lockname) >= min_len do
+          true
+        else
+          Process.sleep(5)
+          false
+        end
+      end)
+
+    if found? do
+      :ok
+    else
+      flunk(
+        "expected lock queue for #{inspect(lockname)} to reach len >= #{min_len}, last len was #{lock_queue_len(lockname)}"
+      )
+    end
+  end
+
+  defp wait_lock_queue_eq!(lockname, expected_len) do
+    found? =
+      Enum.find_value(1..200, fn _ ->
+        if lock_queue_len(lockname) == expected_len do
+          true
+        else
+          Process.sleep(5)
+          false
+        end
+      end)
+
+    if found? do
+      :ok
+    else
+      flunk(
+        "expected lock queue for #{inspect(lockname)} to have len == #{expected_len}, last was #{lock_queue_len(lockname)}"
+      )
+    end
   end
 end

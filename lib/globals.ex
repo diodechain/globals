@@ -28,6 +28,10 @@ defmodule Globals do
     monitors: %{},
     # waiting is a map of {key => [{generation, pid, timer}]}
     waiting: %{},
+    # locks is a map of {lockname => queue of GenServer.from}; head holds the lock, tail waits
+    locks: %{},
+    # lock_monitors maps a monitor ref to {lockname, from} for lock waiters / holders
+    lock_monitors: %{},
     # Generation tracks update_await() call origin times. So that a update_await() call
     # can only be responded to using an update that has be started at or after the update_await() call,
     # but not from an previous update that is still running.
@@ -575,6 +579,24 @@ defmodule Globals do
     {:noreply, %Globals{g | subscribers: subs}}
   end
 
+  def handle_cast({:release_lock, lockname, releaser_pid}, g = %Globals{}) do
+    case Map.get(g.locks, lockname) do
+      nil ->
+        {:noreply, g}
+
+      queue ->
+        case :queue.peek(queue) do
+          {:value, head_from} when elem(head_from, 0) == releaser_pid ->
+            {{:value, ^head_from}, rest} = :queue.out(queue)
+            g = demonitor_lock_holder(g, lockname, head_from)
+            {:noreply, finish_lock_release(g, lockname, rest)}
+
+          _ ->
+            {:noreply, g}
+        end
+    end
+  end
+
   @impl true
   def handle_call({:connect, object, command, callback, id}, _from, g = %Globals{}) do
     Desktop.Env.wx_use_env()
@@ -673,9 +695,36 @@ defmodule Globals do
     {:reply, {Map.get(refs, key), gen}, g}
   end
 
+  def handle_call({:acquire_lock, lockname}, from, g = %Globals{}) do
+    pid = elem(from, 0)
+    ref = Process.monitor(pid)
+    lm = Map.put(g.lock_monitors, ref, {lockname, from})
+
+    case Map.get(g.locks, lockname) do
+      nil ->
+        q = :queue.in(from, :queue.new())
+
+        {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, q), lock_monitors: lm}}
+
+      queue ->
+        case :queue.peek(queue) do
+          :empty ->
+            q = :queue.in(from, :queue.new())
+
+            {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, q), lock_monitors: lm}}
+
+          {:value, _head} ->
+            q2 = :queue.in(from, queue)
+            {:noreply, %Globals{g | locks: Map.put(g.locks, lockname, q2), lock_monitors: lm}}
+        end
+    end
+  end
+
   @impl true
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, g = %Globals{}) do
-    {:noreply, do_unsubscribe(g, :all, pid)}
+  def handle_info({:DOWN, ref, :process, pid, _reason}, g = %Globals{}) do
+    g = handle_lock_process_down(ref, g)
+    g = maybe_unsubscribe_dead_pid(g, ref, pid)
+    {:noreply, g}
   end
 
   def handle_info({:timeout, key, from}, g = %Globals{waiting: waiting}) do
@@ -700,6 +749,82 @@ defmodule Globals do
 
   defp call(what, timeout \\ @timeout) do
     GenServer.call(__MODULE__, what, timeout || @timeout)
+  end
+
+  defp maybe_unsubscribe_dead_pid(g = %Globals{monitors: mons}, ref, pid) do
+    case Map.get(mons, pid) do
+      {^ref, _} -> do_unsubscribe(g, :all, pid)
+      _ -> g
+    end
+  end
+
+  defp handle_lock_process_down(ref, g = %Globals{lock_monitors: lm}) do
+    case Map.pop(lm, ref) do
+      {nil, _} ->
+        g
+
+      {{lockname, from}, lm} ->
+        g = %Globals{g | lock_monitors: lm}
+        queue = Map.get(g.locks, lockname)
+
+        if queue == nil do
+          g
+        else
+          was_head =
+            case :queue.peek(queue) do
+              {:value, head} -> head == from
+              :empty -> false
+            end
+
+          new_queue =
+            queue
+            |> :queue.to_list()
+            |> List.delete(from)
+            |> :queue.from_list()
+
+          g =
+            if :queue.is_empty(new_queue) do
+              %Globals{g | locks: Map.delete(g.locks, lockname)}
+            else
+              %Globals{g | locks: Map.put(g.locks, lockname, new_queue)}
+            end
+
+          if was_head and not :queue.is_empty(new_queue) do
+            {:value, next_from} = :queue.peek(new_queue)
+            GenServer.reply(next_from, :ok)
+          end
+
+          g
+        end
+    end
+  end
+
+  defp find_lock_monitor_ref(%Globals{lock_monitors: lm}, lockname, from) do
+    Enum.find_value(lm, fn
+      {ref, {^lockname, ^from}} -> ref
+      _ -> nil
+    end)
+  end
+
+  defp demonitor_lock_holder(%Globals{} = g, lockname, from) do
+    case find_lock_monitor_ref(g, lockname, from) do
+      nil ->
+        g
+
+      ref ->
+        Process.demonitor(ref, [:flush])
+        %Globals{g | lock_monitors: Map.delete(g.lock_monitors, ref)}
+    end
+  end
+
+  defp finish_lock_release(%Globals{} = g, lockname, rest_queue) do
+    if :queue.is_empty(rest_queue) do
+      %Globals{g | locks: Map.delete(g.locks, lockname)}
+    else
+      {:value, next_from} = :queue.peek(rest_queue)
+      GenServer.reply(next_from, :ok)
+      %Globals{g | locks: Map.put(g.locks, lockname, rest_queue)}
+    end
   end
 
   defp publish(
@@ -766,11 +891,13 @@ defmodule Globals do
     "new_value"
   """
   def locked(lockname, fun) do
-    # `:global.trans({ResourceId, LockRequesterId}, fun)` — the first element scopes the mutex,
-    # the second identifies the requester. Distinct processes must use distinct requester ids
-    # so they actually serialize, while distinct locknames must use distinct resource ids so
-    # unrelated locks do not contend.
-    :global.trans({{__MODULE__, lockname}, self()}, fun)
+    GenServer.call(__MODULE__, {:acquire_lock, lockname}, :infinity)
+
+    try do
+      fun.()
+    after
+      GenServer.cast(__MODULE__, {:release_lock, lockname, self()})
+    end
   end
 
   @doc """
