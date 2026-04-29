@@ -244,6 +244,73 @@ defmodule GlobalsTest do
     assert_receive {:contender_acquired, ^contender}, 1_000
   end
 
+  test "locked allows max_locks concurrent owners for the same lockname" do
+    lockname = {:locked_max_locks_test, System.unique_integer([:positive])}
+    parent = self()
+
+    holder1 = spawn_max_lock_holder(lockname, parent, :holder1_acquired)
+    holder2 = spawn_max_lock_holder(lockname, parent, :holder2_acquired)
+
+    assert_receive :holder1_acquired, 1_000
+    assert_receive :holder2_acquired, 1_000
+    assert lock_owner_count(lockname) == 2
+
+    holder3 = spawn_max_lock_holder(lockname, parent, :holder3_acquired)
+
+    refute_receive :holder3_acquired, 200
+
+    send(holder1, :release)
+    assert_receive :holder3_acquired, 1_000
+    assert lock_owner_count(lockname) == 2
+
+    send(holder2, :release)
+    send(holder3, :release)
+    assert wait_lock_queue_eq!(lockname, 0) == :ok
+    assert_lock_maps_empty()
+  end
+
+  test "locked recursive calls from the same process do not increase owner count" do
+    lockname = {:locked_recursive_test, System.unique_integer([:positive])}
+    parent = self()
+
+    holder =
+      spawn_link(fn ->
+        Globals.locked(lockname, fn ->
+          send(parent, :outer_acquired)
+          assert lock_owner_count(lockname) == 1
+
+          Globals.locked(lockname, fn ->
+            send(parent, :inner_acquired)
+            assert lock_owner_count(lockname) == 1
+          end)
+
+          assert lock_owner_count(lockname) == 1
+
+          receive do
+            :release -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :outer_acquired, 1_000
+    assert_receive :inner_acquired, 1_000
+
+    contender =
+      spawn_link(fn ->
+        Globals.locked(lockname, fn ->
+          send(parent, :contender_acquired)
+        end)
+      end)
+
+    refute_receive :contender_acquired, 200
+
+    send(holder, :release)
+    assert_receive :contender_acquired, 1_000
+    _ = contender
+    assert wait_lock_queue_eq!(lockname, 0) == :ok
+    assert_lock_maps_empty()
+  end
+
   test "locked does not serialize callers using different locknames" do
     parent = self()
     suffix = System.unique_integer([:positive])
@@ -374,25 +441,28 @@ defmodule GlobalsTest do
   end
 
   test "Await race" do
-    a = Task.async(fn -> Globals.await(:b) end)
-    b = Task.async(fn -> Globals.await(:b) end)
-    c = Task.async(fn -> Globals.await(:b) end)
-    d = Task.async(fn -> Globals.await(:b) end)
+    key = {:await_race, System.unique_integer([:positive])}
+    a = Task.async(fn -> Globals.await(key) end)
+    b = Task.async(fn -> Globals.await(key) end)
+    c = Task.async(fn -> Globals.await(key) end)
+    d = Task.async(fn -> Globals.await(key) end)
 
-    Globals.put(:b, 2)
+    Globals.put(key, 2)
     assert [2, 2, 2, 2] = Task.await_many([a, b, c, d])
   end
 
   test "Await update race" do
-    Globals.register(:c, fn ->
+    key = {:await_update_race, System.unique_integer([:positive])}
+
+    Globals.register(key, fn ->
       Process.sleep(1_000)
       3
     end)
 
-    a = Task.async(fn -> Globals.update_await(:c) end)
-    b = Task.async(fn -> Globals.update_await(:c) end)
-    c = Task.async(fn -> Globals.update_await(:c) end)
-    d = Task.async(fn -> Globals.update_await(:c) end)
+    a = Task.async(fn -> Globals.update_await(key) end)
+    b = Task.async(fn -> Globals.update_await(key) end)
+    c = Task.async(fn -> Globals.update_await(key) end)
+    d = Task.async(fn -> Globals.update_await(key) end)
 
     assert [3, 3, 3, 3] = Task.await_many([a, b, c, d])
   end
@@ -424,8 +494,33 @@ defmodule GlobalsTest do
 
     case Map.get(locks, lockname) do
       nil -> 0
-      q -> :queue.len(q)
+      lock -> map_size(lock.owners) + :queue.len(lock.waiters)
     end
+  end
+
+  defp lock_owner_count(lockname) do
+    %Globals{locks: locks} = :sys.get_state(Globals)
+
+    case Map.get(locks, lockname) do
+      nil -> 0
+      lock -> map_size(lock.owners)
+    end
+  end
+
+  defp spawn_max_lock_holder(lockname, parent, acquired_message) do
+    spawn_link(fn ->
+      Globals.locked(
+        lockname,
+        fn ->
+          send(parent, acquired_message)
+
+          receive do
+            :release -> :ok
+          end
+        end,
+        max_locks: 2
+      )
+    end)
   end
 
   defp wait_lock_queue_at_least!(lockname, min_len) do

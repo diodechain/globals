@@ -28,9 +28,9 @@ defmodule Globals do
     monitors: %{},
     # waiting is a map of {key => [{generation, pid, timer}]}
     waiting: %{},
-    # locks is a map of {lockname => queue of GenServer.from}; head holds the lock, tail waits
+    # locks is a map of {lockname => %{max_locks: pos_integer(), owners: map(), waiters: queue}}
     locks: %{},
-    # lock_monitors maps a monitor ref to {lockname, from} for lock waiters / holders
+    # lock_monitors maps a monitor ref to {lockname, pid} for lock waiters / holders
     lock_monitors: %{},
     # Generation tracks update_await() call origin times. So that a update_await() call
     # can only be responded to using an update that has be started at or after the update_await() call,
@@ -580,21 +580,7 @@ defmodule Globals do
   end
 
   def handle_cast({:release_lock, lockname, releaser_pid}, g = %Globals{}) do
-    case Map.get(g.locks, lockname) do
-      nil ->
-        {:noreply, g}
-
-      queue ->
-        case :queue.peek(queue) do
-          {:value, head_from} when elem(head_from, 0) == releaser_pid ->
-            {{:value, ^head_from}, rest} = :queue.out(queue)
-            g = demonitor_lock_holder(g, lockname, head_from)
-            {:noreply, finish_lock_release(g, lockname, rest)}
-
-          _ ->
-            {:noreply, g}
-        end
-    end
+    {:noreply, release_lock_owner(g, lockname, releaser_pid)}
   end
 
   @impl true
@@ -695,27 +681,27 @@ defmodule Globals do
     {:reply, {Map.get(refs, key), gen}, g}
   end
 
-  def handle_call({:acquire_lock, lockname}, from, g = %Globals{}) do
+  def handle_call({:acquire_lock, lockname, max_locks}, from, g = %Globals{}) do
     pid = elem(from, 0)
-    ref = Process.monitor(pid)
-    lm = Map.put(g.lock_monitors, ref, {lockname, from})
 
     case Map.get(g.locks, lockname) do
       nil ->
-        q = :queue.in(from, :queue.new())
+        {lock, g} = new_lock(lockname, from, max_locks, g)
+        {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, lock)}}
 
-        {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, q), lock_monitors: lm}}
+      lock ->
+        cond do
+          Map.has_key?(lock.owners, pid) ->
+            lock = update_owner_depth(lock, pid, &(&1 + 1))
+            {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, lock)}}
 
-      queue ->
-        case :queue.peek(queue) do
-          :empty ->
-            q = :queue.in(from, :queue.new())
+          owner_count(lock) < lock.max_locks ->
+            {lock, g} = add_lock_owner(lockname, lock, from, g)
+            {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, lock)}}
 
-            {:reply, :ok, %Globals{g | locks: Map.put(g.locks, lockname, q), lock_monitors: lm}}
-
-          {:value, _head} ->
-            q2 = :queue.in(from, queue)
-            {:noreply, %Globals{g | locks: Map.put(g.locks, lockname, q2), lock_monitors: lm}}
+          true ->
+            {lock, g} = add_lock_waiter(lockname, lock, from, max_locks, g)
+            {:noreply, %Globals{g | locks: Map.put(g.locks, lockname, lock)}}
         end
     end
   end
@@ -763,68 +749,132 @@ defmodule Globals do
       {nil, _} ->
         g
 
-      {{lockname, from}, lm} ->
+      {{lockname, pid}, lm} ->
         g = %Globals{g | lock_monitors: lm}
-        queue = Map.get(g.locks, lockname)
+        lock = Map.get(g.locks, lockname)
 
-        if queue == nil do
+        if lock == nil do
           g
         else
-          was_head =
-            case :queue.peek(queue) do
-              {:value, head} -> head == from
-              :empty -> false
-            end
-
-          new_queue =
-            queue
-            |> :queue.to_list()
-            |> List.delete(from)
-            |> :queue.from_list()
-
-          g =
-            if :queue.is_empty(new_queue) do
-              %Globals{g | locks: Map.delete(g.locks, lockname)}
+          lock =
+            if owner = Map.get(lock.owners, pid) do
+              if owner.ref == ref do
+                %{
+                  lock
+                  | owners: Map.delete(lock.owners, pid)
+                }
+                |> promote_lock_waiters()
+              else
+                lock
+              end
             else
-              %Globals{g | locks: Map.put(g.locks, lockname, new_queue)}
+              remove_lock_waiter(lock, ref)
             end
 
-          if was_head and not :queue.is_empty(new_queue) do
-            {:value, next_from} = :queue.peek(new_queue)
-            GenServer.reply(next_from, :ok)
+          if empty_lock?(lock) do
+            %Globals{g | locks: Map.delete(g.locks, lockname)}
+          else
+            %Globals{g | locks: Map.put(g.locks, lockname, lock)}
           end
-
-          g
         end
     end
   end
 
-  defp find_lock_monitor_ref(%Globals{lock_monitors: lm}, lockname, from) do
-    Enum.find_value(lm, fn
-      {ref, {^lockname, ^from}} -> ref
-      _ -> nil
-    end)
+  defp new_lock(lockname, from, max_locks, g = %Globals{}) do
+    lock = %{max_locks: max_locks, owners: %{}, waiters: :queue.new()}
+    add_lock_owner(lockname, lock, from, g)
   end
 
-  defp demonitor_lock_holder(%Globals{} = g, lockname, from) do
-    case find_lock_monitor_ref(g, lockname, from) do
+  defp add_lock_owner(lockname, lock, from, g = %Globals{}) do
+    pid = elem(from, 0)
+    ref = Process.monitor(pid)
+
+    lock = %{
+      lock
+      | owners: Map.put(lock.owners, pid, %{from: from, ref: ref, depth: 1})
+    }
+
+    g = %Globals{g | lock_monitors: Map.put(g.lock_monitors, ref, {lockname, pid})}
+    {lock, g}
+  end
+
+  defp add_lock_waiter(lockname, lock, from, max_locks, g = %Globals{}) do
+    ref = Process.monitor(elem(from, 0))
+    waiter = %{from: from, ref: ref, max_locks: max_locks}
+    lock = %{lock | waiters: :queue.in(waiter, lock.waiters)}
+    g = %Globals{g | lock_monitors: Map.put(g.lock_monitors, ref, {lockname, elem(from, 0)})}
+    {lock, g}
+  end
+
+  defp update_owner_depth(lock, pid, update_fun) do
+    update_in(lock.owners[pid].depth, update_fun)
+  end
+
+  defp release_lock_owner(g = %Globals{}, lockname, releaser_pid) do
+    case Map.get(g.locks, lockname) do
       nil ->
         g
 
-      ref ->
-        Process.demonitor(ref, [:flush])
-        %Globals{g | lock_monitors: Map.delete(g.lock_monitors, ref)}
+      lock ->
+        case Map.get(lock.owners, releaser_pid) do
+          nil ->
+            g
+
+          %{depth: depth} when depth > 1 ->
+            lock = update_owner_depth(lock, releaser_pid, &(&1 - 1))
+            %Globals{g | locks: Map.put(g.locks, lockname, lock)}
+
+          owner ->
+            Process.demonitor(owner.ref, [:flush])
+            lock = %{lock | owners: Map.delete(lock.owners, releaser_pid)}
+            lock = promote_lock_waiters(lock)
+            g = %Globals{g | lock_monitors: Map.delete(g.lock_monitors, owner.ref)}
+
+            if empty_lock?(lock) do
+              %Globals{g | locks: Map.delete(g.locks, lockname)}
+            else
+              %Globals{g | locks: Map.put(g.locks, lockname, lock)}
+            end
+        end
     end
   end
 
-  defp finish_lock_release(%Globals{} = g, lockname, rest_queue) do
-    if :queue.is_empty(rest_queue) do
-      %Globals{g | locks: Map.delete(g.locks, lockname)}
+  defp promote_lock_waiters(lock) do
+    if owner_count(lock) < lock.max_locks and not :queue.is_empty(lock.waiters) do
+      {{:value, waiter}, waiters} = :queue.out(lock.waiters)
+      pid = elem(waiter.from, 0)
+      max_locks = if owner_count(lock) == 0, do: waiter.max_locks, else: lock.max_locks
+      GenServer.reply(waiter.from, :ok)
+
+      lock = %{
+        lock
+        | max_locks: max_locks,
+          owners: Map.put(lock.owners, pid, %{from: waiter.from, ref: waiter.ref, depth: 1}),
+          waiters: waiters
+      }
+
+      promote_lock_waiters(lock)
     else
-      {:value, next_from} = :queue.peek(rest_queue)
-      GenServer.reply(next_from, :ok)
-      %Globals{g | locks: Map.put(g.locks, lockname, rest_queue)}
+      lock
     end
+  end
+
+  defp remove_lock_waiter(lock, ref) do
+    waiters =
+      lock.waiters
+      |> :queue.to_list()
+      |> Enum.reject(&(&1.ref == ref))
+      |> :queue.from_list()
+
+    %{lock | waiters: waiters}
+  end
+
+  defp owner_count(lock) do
+    map_size(lock.owners)
+  end
+
+  defp empty_lock?(lock) do
+    owner_count(lock) == 0 and :queue.is_empty(lock.waiters)
   end
 
   defp publish(
@@ -882,21 +932,37 @@ defmodule Globals do
     until the function returns.
 
     This is useful for ensuring that only one process can update the key at a time.
+    Use `max_locks` to allow multiple processes to hold the same lock concurrently.
+    Recursive calls from a process that already holds the lock do not count against
+    `max_locks`.
 
     - lockname is the name of the lock and can be any() term
+    - opts.max_locks is the maximum number of processes that can hold the lock at once
 
     Example:
 
     iex> Globals.locked(:lockname, fn -> "new_value" end)
     "new_value"
   """
-  def locked(lockname, fun) do
-    GenServer.call(__MODULE__, {:acquire_lock, lockname}, :infinity)
+  def locked(lockname, fun, opts \\ []) do
+    max_locks = lock_max_locks(opts)
+    GenServer.call(__MODULE__, {:acquire_lock, lockname, max_locks}, :infinity)
 
     try do
       fun.()
     after
       GenServer.cast(__MODULE__, {:release_lock, lockname, self()})
+    end
+  end
+
+  defp lock_max_locks(opts) do
+    max_locks = Keyword.get(opts, :max_locks, 1)
+
+    if is_integer(max_locks) and max_locks > 0 do
+      max_locks
+    else
+      raise ArgumentError,
+            "expected :max_locks to be a positive integer, got: #{inspect(max_locks)}"
     end
   end
 
