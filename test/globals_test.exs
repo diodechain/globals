@@ -475,6 +475,78 @@ defmodule GlobalsTest do
     assert Globals.incr(:d) == 4
   end
 
+  describe "publish debouncing" do
+    test "put with no subscribers does not schedule a Debouncer event" do
+      key = {:publish_no_subs, System.unique_integer([:positive])}
+      Globals.put(key, String.duplicate("x", 1024))
+      _ = :sys.get_state(Globals)
+
+      events = Debouncer.events()
+
+      assert Enum.find(events, fn
+               {Globals, :publish, ^key} -> true
+               {Globals, :publish, ^key, _} -> true
+               _ -> false
+             end) == nil
+    end
+
+    test "rapid put calls coalesce on key without embedding value in Debouncer key" do
+      key = {:publish_coalesce, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      large1 = String.duplicate("a", 512)
+      large2 = String.duplicate("b", 512)
+      large3 = String.duplicate("c", 512)
+
+      Globals.put(key, large1)
+      assert_receive {:update, ^key, ^large1}, 1_000
+
+      Globals.put(key, large2)
+      Globals.put(key, large3)
+      _ = :sys.get_state(Globals)
+
+      matching_keys =
+        Enum.filter(Debouncer.events(), fn
+          {Globals, :publish, ^key} -> true
+          {Globals, :publish, ^key, _} -> true
+          _ -> false
+        end)
+
+      assert [{Globals, :publish, ^key}] = matching_keys
+
+      assert_receive {:update, ^key, ^large3}, 1_000
+      refute_receive {:update, ^key, ^large2}, 200
+    end
+
+    test "push delivers distinct events, dedups identical ones, and hashes large payloads" do
+      key = {:publish_push, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.push(key, :ev1)
+      Globals.push(key, :ev2)
+      Globals.push(key, :ev1)
+
+      assert_receive {:update, ^key, :ev1}, 1_000
+      assert_receive {:update, ^key, :ev2}, 1_000
+
+      large = %{payload: String.duplicate("z", 1024)}
+      Globals.push(key, large)
+      assert_receive {:update, ^key, ^large}, 1_000
+
+      expected_hash = :crypto.hash(:sha256, :erlang.term_to_binary(large))
+
+      matching_keys =
+        Enum.filter(Debouncer.events(), fn
+          {Globals, :push, ^key, _} -> true
+          _ -> false
+        end)
+
+      assert Enum.any?(matching_keys, fn {Globals, :push, ^key, token} ->
+               token == expected_hash
+             end)
+    end
+  end
+
   # If :global.trans leaked the mutex on failure, Task.await/2 would time out.
   defp assert_follow_up_locked_acquires(lockname) do
     assert Task.await(

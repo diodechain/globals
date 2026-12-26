@@ -669,7 +669,7 @@ defmodule Globals do
   def handle_call({:push, key, value}, _from, g = %Globals{generation: generation}) do
     :ets.delete(__MODULE__, key)
     g = %Globals{g | generation: generation + 1}
-    {:reply, value, publish(g, key, value, nil, nil)}
+    {:reply, value, publish(g, key, value, nil, nil, :push)}
   end
 
   def handle_call({:get_g, key, default}, _from, g = %Globals{generation: generation}) do
@@ -882,31 +882,40 @@ defmodule Globals do
          key,
          value,
          old,
-         src_gen
+         src_gen,
+         mode \\ :put
        ) do
     if old == nil or value != old do
       pids = Map.keys(Map.get(subs, key, %{}))
 
-      Debouncer.immediate(
-        {__MODULE__, :publish, key, value},
-        fn ->
-          {pids, mfas} = Enum.split_with(pids, &is_pid/1)
-
-          for pid <- pids do
-            send(pid, {:update, key, value})
+      if pids != [] do
+        debounce_key =
+          case mode do
+            :push -> {__MODULE__, :push, key, push_dedup_token(value)}
+            _ -> {__MODULE__, :publish, key}
           end
 
-          for fun <- mfas do
-            case fun do
-              {module, fun, args} -> apply(module, fun, args)
-              no_args when is_function(fun, 0) -> no_args.()
-              one_arg when is_function(fun, 1) -> one_arg.(value)
-              two_arg when is_function(fun, 2) -> two_arg.(key, value)
+        Debouncer.immediate(
+          debounce_key,
+          fn ->
+            {pids, mfas} = Enum.split_with(pids, &is_pid/1)
+
+            for pid <- pids do
+              send(pid, {:update, key, value})
             end
-          end
-        end,
-        500
-      )
+
+            for fun <- mfas do
+              case fun do
+                {module, fun, args} -> apply(module, fun, args)
+                no_args when is_function(fun, 0) -> no_args.()
+                one_arg when is_function(fun, 1) -> one_arg.(value)
+                two_arg when is_function(fun, 2) -> two_arg.(key, value)
+              end
+            end
+          end,
+          500
+        )
+      end
 
       for dep_key <- Map.get(deps, key, []) do
         update(dep_key)
@@ -926,6 +935,13 @@ defmodule Globals do
     waiting = if list == [], do: Map.delete(waiting, key), else: Map.put(waiting, key, list)
     %Globals{g | waiting: waiting}
   end
+
+  defp push_dedup_token(value)
+       when is_atom(value) or is_number(value) or (is_binary(value) and byte_size(value) <= 64),
+       do: value
+
+  defp push_dedup_token(value),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(value))
 
   @doc """
     Locked locks the given lockname and calls the given function with the lock held
