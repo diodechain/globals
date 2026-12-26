@@ -545,6 +545,33 @@ defmodule GlobalsTest do
                token == expected_hash
              end)
     end
+
+    test "pop cancels a delayed put notification so subscribers do not receive stale values" do
+      key = {:publish_pop_cancel, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      Globals.put(key, :stale)
+      assert Globals.pop(key) == :stale
+
+      refute_receive {:update, ^key, :stale}, 700
+    end
+
+    test "push cancels a delayed put notification so earlier values do not arrive after push" do
+      key = {:publish_push_cancel, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      Globals.put(key, :stale)
+      Globals.push(key, :pushed)
+
+      assert_receive {:update, ^key, :pushed}, 1_000
+      refute_receive {:update, ^key, :stale}, 700
+    end
   end
 
   # If :global.trans leaked the mutex on failure, Task.await/2 would time out.

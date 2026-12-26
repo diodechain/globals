@@ -177,7 +177,8 @@ defmodule Globals do
 
       value ->
         :ets.delete(__MODULE__, key)
-        GenServer.cast(__MODULE__, :pop)
+        Debouncer.cancel({__MODULE__, :publish, key})
+        GenServer.cast(__MODULE__, {:pop, key})
         value
     end
   end
@@ -552,6 +553,11 @@ defmodule Globals do
     {:noreply, %Globals{g | generation: generation + 1}}
   end
 
+  def handle_cast({:pop, key}, g = %Globals{generation: generation}) do
+    Debouncer.cancel({__MODULE__, :publish, key})
+    {:noreply, %Globals{g | generation: generation + 1}}
+  end
+
   def handle_cast({:subscribe, whom, key}, g = %Globals{subscribers: subs, monitors: mons})
       when is_pid(whom) do
     {ref, keys} =
@@ -668,6 +674,7 @@ defmodule Globals do
 
   def handle_call({:push, key, value}, _from, g = %Globals{generation: generation}) do
     :ets.delete(__MODULE__, key)
+    Debouncer.cancel({__MODULE__, :publish, key})
     g = %Globals{g | generation: generation + 1}
     {:reply, value, publish(g, key, value, nil, nil, :push)}
   end
@@ -889,32 +896,23 @@ defmodule Globals do
       pids = Map.keys(Map.get(subs, key, %{}))
 
       if pids != [] do
-        debounce_key =
+        {debounce_key, notify_fun} =
           case mode do
-            :push -> {__MODULE__, :push, key, push_dedup_token(value)}
-            _ -> {__MODULE__, :publish, key}
+            :push ->
+              {{__MODULE__, :push, key, push_dedup_token(value)},
+               fn -> notify_subscribers(pids, key, value) end}
+
+            _ ->
+              {{__MODULE__, :publish, key},
+               fn ->
+                 case :ets.lookup(__MODULE__, key) do
+                   [{^key, current}] -> notify_subscribers(pids, key, current)
+                   [] -> :ok
+                 end
+               end}
           end
 
-        Debouncer.immediate(
-          debounce_key,
-          fn ->
-            {pids, mfas} = Enum.split_with(pids, &is_pid/1)
-
-            for pid <- pids do
-              send(pid, {:update, key, value})
-            end
-
-            for fun <- mfas do
-              case fun do
-                {module, fun, args} -> apply(module, fun, args)
-                no_args when is_function(fun, 0) -> no_args.()
-                one_arg when is_function(fun, 1) -> one_arg.(value)
-                two_arg when is_function(fun, 2) -> two_arg.(key, value)
-              end
-            end
-          end,
-          500
-        )
+        Debouncer.immediate(debounce_key, notify_fun, 500)
       end
 
       for dep_key <- Map.get(deps, key, []) do
@@ -934,6 +932,23 @@ defmodule Globals do
 
     waiting = if list == [], do: Map.delete(waiting, key), else: Map.put(waiting, key, list)
     %Globals{g | waiting: waiting}
+  end
+
+  defp notify_subscribers(pids, key, value) do
+    {pids, mfas} = Enum.split_with(pids, &is_pid/1)
+
+    for pid <- pids do
+      send(pid, {:update, key, value})
+    end
+
+    for fun <- mfas do
+      case fun do
+        {module, fun, args} -> apply(module, fun, args)
+        no_args when is_function(fun, 0) -> no_args.()
+        one_arg when is_function(fun, 1) -> one_arg.(value)
+        two_arg when is_function(fun, 2) -> two_arg.(key, value)
+      end
+    end
   end
 
   defp push_dedup_token(value)
