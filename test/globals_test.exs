@@ -475,6 +475,133 @@ defmodule GlobalsTest do
     assert Globals.incr(:d) == 4
   end
 
+  describe "publish debouncing" do
+    test "put with no subscribers does not schedule a Debouncer event" do
+      key = {:publish_no_subs, System.unique_integer([:positive])}
+      Globals.put(key, String.duplicate("x", 1024))
+      _ = :sys.get_state(Globals)
+
+      events = Debouncer.events()
+
+      assert Enum.find(events, fn
+               {Globals, :publish, ^key} -> true
+               {Globals, :publish, ^key, _} -> true
+               _ -> false
+             end) == nil
+    end
+
+    test "rapid put calls coalesce on key without embedding value in Debouncer key" do
+      key = {:publish_coalesce, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      large1 = String.duplicate("a", 512)
+      large2 = String.duplicate("b", 512)
+      large3 = String.duplicate("c", 512)
+
+      Globals.put(key, large1)
+      assert_receive {:update, ^key, ^large1}, 1_000
+
+      Globals.put(key, large2)
+      Globals.put(key, large3)
+      _ = :sys.get_state(Globals)
+
+      matching_keys =
+        Enum.filter(Debouncer.events(), fn
+          {Globals, :publish, ^key} -> true
+          {Globals, :publish, ^key, _} -> true
+          _ -> false
+        end)
+
+      assert [{Globals, :publish, ^key}] = matching_keys
+
+      assert_receive {:update, ^key, ^large3}, 1_000
+      refute_receive {:update, ^key, ^large2}, 200
+    end
+
+    test "push delivers distinct events, dedups identical ones, and hashes large payloads" do
+      key = {:publish_push, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.push(key, :ev1)
+      Globals.push(key, :ev2)
+      Globals.push(key, :ev1)
+
+      assert_receive {:update, ^key, :ev1}, 1_000
+      assert_receive {:update, ^key, :ev2}, 1_000
+
+      large = %{payload: String.duplicate("z", 1024)}
+      Globals.push(key, large)
+      assert_receive {:update, ^key, ^large}, 1_000
+
+      expected_hash = :crypto.hash(:sha256, :erlang.term_to_binary(large))
+
+      matching_keys =
+        Enum.filter(Debouncer.events(), fn
+          {Globals, :push, ^key, _} -> true
+          _ -> false
+        end)
+
+      assert Enum.any?(matching_keys, fn {Globals, :push, ^key, token} ->
+               token == expected_hash
+             end)
+    end
+
+    test "pop cancels a delayed put notification so subscribers do not receive stale values" do
+      key = {:publish_pop_cancel, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      Globals.put(key, :stale)
+      assert Globals.pop(key) == :stale
+
+      refute_receive {:update, ^key, :stale}, 700
+    end
+
+    test "push cancels a delayed put notification so earlier values do not arrive after push" do
+      key = {:publish_push_cancel, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      Globals.put(key, :stale)
+      Globals.push(key, :pushed)
+
+      assert_receive {:update, ^key, :pushed}, 1_000
+      refute_receive {:update, ^key, :stale}, 700
+    end
+
+    test "pop cast does not cancel a concurrent later put when ETS has a new value" do
+      key = {:publish_pop_race, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      # Simulate a concurrent put restoring ETS before the {:pop, key} cast is processed
+      :ets.insert(Globals, {key, :second})
+      GenServer.cast(Globals, {:put, key, :first, :second, nil})
+      GenServer.cast(Globals, {:pop, key})
+
+      assert_receive {:update, ^key, :second}, 1_000
+    end
+
+    test "superseded put cast does not produce duplicate updates of newer ETS value" do
+      key = {:publish_superseded, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      # ETS already contains :newer before the :older cast is processed
+      :ets.insert(Globals, {key, :newer})
+      GenServer.cast(Globals, {:put, key, nil, :older, nil})
+      GenServer.cast(Globals, {:put, key, :older, :newer, nil})
+
+      assert_receive {:update, ^key, :newer}, 1_000
+      refute_receive {:update, ^key, :newer}, 700
+    end
+  end
+
   # If :global.trans leaked the mutex on failure, Task.await/2 would time out.
   defp assert_follow_up_locked_acquires(lockname) do
     assert Task.await(
