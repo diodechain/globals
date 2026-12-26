@@ -572,6 +572,34 @@ defmodule GlobalsTest do
       assert_receive {:update, ^key, :pushed}, 1_000
       refute_receive {:update, ^key, :stale}, 700
     end
+
+    test "pop cast does not cancel a concurrent later put when ETS has a new value" do
+      key = {:publish_pop_race, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      Globals.put(key, :first)
+      assert_receive {:update, ^key, :first}, 1_000
+
+      # Simulate a concurrent put restoring ETS before the {:pop, key} cast is processed
+      :ets.insert(Globals, {key, :second})
+      GenServer.cast(Globals, {:put, key, :first, :second, nil})
+      GenServer.cast(Globals, {:pop, key})
+
+      assert_receive {:update, ^key, :second}, 1_000
+    end
+
+    test "superseded put cast does not produce duplicate updates of newer ETS value" do
+      key = {:publish_superseded, System.unique_integer([:positive])}
+      Globals.subscribe(key)
+
+      # ETS already contains :newer before the :older cast is processed
+      :ets.insert(Globals, {key, :newer})
+      GenServer.cast(Globals, {:put, key, nil, :older, nil})
+      GenServer.cast(Globals, {:put, key, :older, :newer, nil})
+
+      assert_receive {:update, ^key, :newer}, 1_000
+      refute_receive {:update, ^key, :newer}, 700
+    end
   end
 
   # If :global.trans leaked the mutex on failure, Task.await/2 would time out.

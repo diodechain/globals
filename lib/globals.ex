@@ -177,7 +177,6 @@ defmodule Globals do
 
       value ->
         :ets.delete(__MODULE__, key)
-        Debouncer.cancel({__MODULE__, :publish, key})
         GenServer.cast(__MODULE__, {:pop, key})
         value
     end
@@ -554,7 +553,10 @@ defmodule Globals do
   end
 
   def handle_cast({:pop, key}, g = %Globals{generation: generation}) do
-    Debouncer.cancel({__MODULE__, :publish, key})
+    if :ets.lookup(__MODULE__, key) == [] do
+      Debouncer.cancel({__MODULE__, :publish, key})
+    end
+
     {:noreply, %Globals{g | generation: generation + 1}}
   end
 
@@ -896,23 +898,28 @@ defmodule Globals do
       pids = Map.keys(Map.get(subs, key, %{}))
 
       if pids != [] do
-        {debounce_key, notify_fun} =
-          case mode do
-            :push ->
-              {{__MODULE__, :push, key, push_dedup_token(value)},
-               fn -> notify_subscribers(pids, key, value) end}
+        case mode do
+          :push ->
+            Debouncer.immediate(
+              {__MODULE__, :push, key, push_dedup_token(value)},
+              fn -> notify_subscribers(pids, key, value) end,
+              500
+            )
 
-            _ ->
-              {{__MODULE__, :publish, key},
-               fn ->
-                 case :ets.lookup(__MODULE__, key) do
-                   [{^key, current}] -> notify_subscribers(pids, key, current)
-                   [] -> :ok
-                 end
-               end}
-          end
-
-        Debouncer.immediate(debounce_key, notify_fun, 500)
+          _ ->
+            if :ets.lookup(__MODULE__, key) == [{key, value}] do
+              Debouncer.immediate(
+                {__MODULE__, :publish, key},
+                fn ->
+                  case :ets.lookup(__MODULE__, key) do
+                    [{^key, current}] -> notify_subscribers(pids, key, current)
+                    [] -> :ok
+                  end
+                end,
+                500
+              )
+            end
+        end
       end
 
       for dep_key <- Map.get(deps, key, []) do
